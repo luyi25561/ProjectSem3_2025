@@ -1,18 +1,44 @@
-import pandas as pd
+"""Generate the simulated hourly soil-moisture dataset.
+
+The pot is not watered during the record. Moisture follows a slow exponential
+drying trend with a small diurnal variation and additive sensor noise. The
+record contains 200 hourly samples, i.e. about 8.3 days, which is well above
+the two-day minimum required by the assignment.
+"""
+
 import numpy as np
+import pandas as pd
 
-# 一共生成 200 个时间点
-time = np.arange(0, 200)
-# 基础缓慢变化 + 随机扰动
-base_trend = 45 + 15 * np.sin(time / 20)
-noise = np.random.normal(0, 3, size=len(time))
-moisture = base_trend + noise
-# 限制在合理区间
-moisture = np.clip(moisture, 20, 80)
+HOURS = 200
+SEED = 42
+OUTPUT_FILE = "soil_moisture.csv"
 
-df = pd.DataFrame({
-    "time": time,
-    "soil_moisture": moisture
-})
-df.to_csv("soil_moisture.csv", index=False)
-print("soil_moisture.csv 生成完成")
+
+def main() -> None:
+    rng = np.random.default_rng(SEED)
+    time = np.arange(HOURS)
+
+    # Slow drying curve: 38 + 24 = 62 at t = 0, falling towards 38.
+    base_trend = 38.0 + 24.0 * np.exp(-time / 96.0)
+    # Daytime evaporation is slightly stronger than night-time loss.
+    diurnal = 2.2 * np.sin(2.0 * np.pi * (time - 8.0) / 24.0)
+    noise = rng.normal(0.0, 1.0, size=HOURS)
+
+    moisture = np.clip(base_trend + diurnal + noise, 25.0, 75.0)
+
+    timestamp = pd.Timestamp("2026-12-01 00:00") + pd.to_timedelta(time, unit="h")
+    frame = pd.DataFrame(
+        {
+            "timestamp": timestamp,
+            "time": time,
+            "soil_moisture": moisture,
+        }
+    )
+    frame.to_csv(OUTPUT_FILE, index=False)
+
+    print(f"Wrote {len(frame)} hourly rows to {OUTPUT_FILE}")
+    print(frame.head().to_string(index=False))
+
+
+if __name__ == "__main__":
+    main()
