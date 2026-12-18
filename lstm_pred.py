@@ -1,65 +1,212 @@
-import pandas as pd
-import numpy as np
+"""Lightweight LSTM with a chronological 12-hour holdout.
+
+The Min-Max scaler is fitted on the training portion only. Two evaluation
+modes are reported:
+
+* one-step, teacher-forced predictions on the held-out hours;
+* a recursive 12-hour forecast started from the last training window.
+
+The recursive forecast is the deployment-like mode: each prediction is fed
+back as the next input, so errors can accumulate over the horizon.
+"""
+
+import json
+import os
+
+import matplotlib
+
+matplotlib.use("Agg")
+
 import matplotlib.pyplot as plt
-from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import LSTM, Dense
+import numpy as np
+import pandas as pd
+from sklearn.metrics import mean_absolute_error, mean_squared_error
 from sklearn.preprocessing import MinMaxScaler
-from sklearn.metrics import mean_squared_error
 
-df = pd.read_csv("processed_soil_moisture.csv")
-data = df["smoothed_moisture"].values.reshape(-1, 1)
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
-scaler = MinMaxScaler(feature_range=(0, 1))
-scaled_data = scaler.fit_transform(data)
+import tensorflow as tf
+from tensorflow.keras.layers import Dense, Input, LSTM
+from tensorflow.keras.models import Sequential
 
-seq_len = 10
-X, y = [], []
-for i in range(seq_len, len(scaled_data)):
-    X.append(scaled_data[i-seq_len:i, 0])
-    y.append(scaled_data[i, 0])
+HORIZON = 12
+SEQ_LEN = 10
+EPOCHS = 20
+BATCH_SIZE = 8
+SEED = 42
+METRICS_FILE = "lstm_metrics.json"
+SCALER_FILE = "scaler_params.json"
+FORECAST_FILE = "lstm_forecast.csv"
+FIGURE_FILE = "lstm_pred_plot.png"
 
-X, y = np.array(X), np.array(y)
-X = np.reshape(X, (X.shape[0], X.shape[1], 1))
 
-split = int(0.8 * len(X))
-X_train, X_test = X[:split], X[split:]
-y_train, y_test = y[:split], y[split:]
+def error_metrics(actual: np.ndarray, predicted: np.ndarray) -> dict:
+    mse = mean_squared_error(actual, predicted)
+    return {
+        "mse": float(mse),
+        "rmse": float(np.sqrt(mse)),
+        "mae": float(mean_absolute_error(actual, predicted)),
+    }
 
-model = Sequential()
-model.add(LSTM(units=50, return_sequences=False, input_shape=(X_train.shape[1], 1)))
-model.add(Dense(1))
-model.compile(optimizer="adam", loss="mean_squared_error")
 
-model.fit(X_train, y_train, epochs=20, batch_size=8, verbose=1)
+def main() -> None:
+    tf.keras.utils.set_random_seed(SEED)
 
-y_pred_test = model.predict(X_test)
-y_pred_test = scaler.inverse_transform(y_pred_test)
-y_test_inv = scaler.inverse_transform(y_test.reshape(-1,1))
-mse = mean_squared_error(y_test_inv, y_pred_test)
-print(f"LSTM Test MSE: {mse:.2f}")
+    df = pd.read_csv("processed_soil_moisture.csv")
+    train_end = len(df) - HORIZON
+    test = df.iloc[train_end:].copy()
 
-last_seq = scaled_data[-seq_len:]
-future_pred = []
-for _ in range(12):
-    pred = model.predict(last_seq.reshape(1, seq_len, 1), verbose=0)
-    future_pred.append(pred[0,0])
-    last_seq = np.append(last_seq[1:], pred, axis=0)
-future_pred = scaler.inverse_transform(np.array(future_pred).reshape(-1,1))
+    train_values = df["smoothed_moisture"].to_numpy()[:train_end].reshape(-1, 1)
+    scaler = MinMaxScaler(feature_range=(0.0, 1.0))
+    scaler.fit(train_values)
 
-y_inv = scaler.inverse_transform(y.reshape(-1,1))
-time_axis = df["time"][seq_len:]
+    scaled = scaler.transform(
+        df["smoothed_moisture"].to_numpy().reshape(-1, 1)
+    ).reshape(-1)
 
-plt.figure(figsize=(12,5))
-plt.plot(time_axis, y_inv, label="Smoothed actual")
-plt.plot(time_axis[split:], y_pred_test, "ro", label="LSTM test predict")
-future_time = np.arange(df["time"].max()+1, df["time"].max()+13)
-plt.plot(future_time, future_pred, "g--", label="LSTM future 12-step forecast")
+    features = []
+    targets = []
+    for index in range(SEQ_LEN, train_end):
+        features.append(scaled[index - SEQ_LEN:index])
+        targets.append(scaled[index])
 
-plt.xlabel("Time step")
-plt.ylabel("Soil Moisture")
-plt.legend()
-plt.title("LSTM Prediction of Soil Moisture")
-plt.grid(True)
-plt.savefig("lstm_pred_plot.png", dpi=300)
-plt.show()
+    features = np.asarray(features).reshape(-1, SEQ_LEN, 1)
+    targets = np.asarray(targets)
 
+    model = Sequential(
+        [
+            Input(shape=(SEQ_LEN, 1)),
+            LSTM(50),
+            Dense(1),
+        ]
+    )
+    model.compile(optimizer="adam", loss="mean_squared_error")
+    model.fit(
+        features,
+        targets,
+        epochs=EPOCHS,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        verbose=0,
+    )
+
+    # One-step predictions on the held-out hours, using the true history.
+    one_step_scaled = []
+    for index in range(train_end, len(df)):
+        window = scaled[index - SEQ_LEN:index]
+        prediction = model.predict(window.reshape(1, SEQ_LEN, 1), verbose=0)
+        one_step_scaled.append(prediction[0, 0])
+    one_step = scaler.inverse_transform(
+        np.asarray(one_step_scaled).reshape(-1, 1)
+    ).reshape(-1)
+
+    # Recursive 12-hour forecast from the last training window.
+    window = scaled[train_end - SEQ_LEN:train_end].copy()
+    recursive_scaled = []
+    for _ in range(HORIZON):
+        prediction = model.predict(window.reshape(1, SEQ_LEN, 1), verbose=0)
+        recursive_scaled.append(prediction[0, 0])
+        window = np.append(window[1:], prediction[0, 0])
+    recursive = scaler.inverse_transform(
+        np.asarray(recursive_scaled).reshape(-1, 1)
+    ).reshape(-1)
+
+    actual = test["smoothed_moisture"].to_numpy()
+    metrics = {
+        "horizon_hours": HORIZON,
+        "sequence_length": SEQ_LEN,
+        "epochs": EPOCHS,
+        "batch_size": BATCH_SIZE,
+        "train_rows": int(train_end),
+        "test_rows": int(len(test)),
+        "one_step": error_metrics(actual, one_step),
+        "recursive_12_step": error_metrics(actual, recursive),
+    }
+    with open(METRICS_FILE, "w", encoding="utf-8") as handle:
+        json.dump(metrics, handle, indent=2)
+
+    scaler_params = {
+        "feature_range": [0.0, 1.0],
+        "data_min": float(scaler.data_min_[0]),
+        "data_max": float(scaler.data_max_[0]),
+    }
+    with open(SCALER_FILE, "w", encoding="utf-8") as handle:
+        json.dump(scaler_params, handle, indent=2)
+
+    pd.DataFrame(
+        {
+            "time": test["time"].to_numpy(),
+            "actual": actual,
+            "one_step": one_step,
+            "recursive_12_step": recursive,
+        }
+    ).to_csv(FORECAST_FILE, index=False)
+
+    print("One-step holdout:")
+    print(
+        "  MSE {mse:.3f}  RMSE {rmse:.3f}  MAE {mae:.3f}".format(
+            **metrics["one_step"]
+        )
+    )
+    print("Recursive 12-hour holdout:")
+    print(
+        "  MSE {mse:.3f}  RMSE {rmse:.3f}  MAE {mae:.3f}".format(
+            **metrics["recursive_12_step"]
+        )
+    )
+
+    fig, ax = plt.subplots(figsize=(12, 5), dpi=300)
+    ax.plot(
+        df["time"],
+        df["smoothed_moisture"],
+        color="#1f77b4",
+        linewidth=1.8,
+        label="Smoothed measured moisture",
+    )
+    ax.axvline(
+        df["time"].iloc[train_end - 1],
+        color="black",
+        linestyle=":",
+        linewidth=1.0,
+        label="Training / holdout boundary",
+    )
+    ax.scatter(
+        test["time"],
+        actual,
+        color="#d62728",
+        s=28,
+        zorder=4,
+        label="Held-out actual",
+    )
+    ax.plot(
+        test["time"],
+        one_step,
+        "o",
+        color="#ff7f0e",
+        markersize=4,
+        label="LSTM one-step prediction",
+    )
+    ax.plot(
+        test["time"],
+        recursive,
+        color="#2ca02c",
+        linestyle="--",
+        linewidth=2.0,
+        label="LSTM recursive 12-hour forecast",
+    )
+    ax.set_xlabel("Time (hours)")
+    ax.set_ylabel("Soil moisture (%)")
+    ax.set_title("LSTM: one-step and recursive 12-hour holdout forecasts")
+    ax.legend(loc="upper right")
+    ax.grid(alpha=0.3)
+
+    fig.tight_layout()
+    fig.savefig(FIGURE_FILE, bbox_inches="tight")
+    print(f"Saved {FIGURE_FILE}")
+    print(f"Saved {FORECAST_FILE}")
+    print(f"Saved {METRICS_FILE}")
+    print(f"Saved {SCALER_FILE}")
+
+
+if __name__ == "__main__":
+    main()

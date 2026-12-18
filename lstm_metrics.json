@@ -1,0 +1,18 @@
+{
+  "horizon_hours": 12,
+  "sequence_length": 10,
+  "epochs": 20,
+  "batch_size": 8,
+  "train_rows": 184,
+  "test_rows": 12,
+  "one_step": {
+    "mse": 4.171823978424072,
+    "rmse": 2.0425043398788834,
+    "mae": 1.9890638589859009
+  },
+  "recursive_12_step": {
+    "mse": 12.896014213562012,
+    "rmse": 3.5911020889919034,
+    "mae": 3.3954334259033203
+  }
+}
