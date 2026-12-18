@@ -1,22 +1,51 @@
+"""Denoise the raw series and add a Min-Max scaled column for analysis.
+
+The moving average is causal: the value at time t is the mean of the current
+sample and the four preceding samples. The scaled column is used for the
+exploratory plot and for reporting; the LSTM script fits its own Min-Max
+scaler on the training portion only.
+"""
+
 import pandas as pd
-import numpy as np
 
-# 读取原始数据
-df = pd.read_csv("soil_moisture.csv")
+WINDOW_SIZE = 5
+OUTPUT_FILE = "processed_soil_moisture.csv"
 
-# 滑动平均降噪，窗口大小5
-window_size = 5
-df["smoothed_moisture"] = df["soil_moisture"].rolling(window=window_size, center=True).mean()
-df = df.dropna()
 
-# Min-Max 归一化到 [0,1]
-min_val = df["smoothed_moisture"].min()
-max_val = df["smoothed_moisture"].max()
-df["normalized_moisture"] = (df["smoothed_moisture"] - min_val) / (max_val - min_val)
+def main() -> None:
+    df = pd.read_csv("soil_moisture.csv")
 
-# 保存处理后的数据
-df.to_csv("processed_soil_moisture.csv", index=False)
+    # Causal moving average. The first WINDOW_SIZE - 1 rows are incomplete.
+    df["smoothed_moisture"] = (
+        df["soil_moisture"].rolling(window=WINDOW_SIZE, center=False).mean()
+    )
+    df = df.dropna().reset_index(drop=True)
 
-print("预处理完成！")
-print(f"最小值：{min_val:.3f}，最大值：{max_val:.3f}")
-print("输出文件：processed_soil_moisture.csv")
+    # Min-Max scaling of the smoothed series for visualisation and reporting.
+    min_val = df["smoothed_moisture"].min()
+    max_val = df["smoothed_moisture"].max()
+    df["normalized_moisture"] = (
+        df["smoothed_moisture"] - min_val
+    ) / (max_val - min_val)
+
+    df.to_csv(OUTPUT_FILE, index=False)
+
+    print(f"Wrote {len(df)} processed rows to {OUTPUT_FILE}")
+    print(f"Minimum smoothed moisture: {min_val:.3f}")
+    print(f"Maximum smoothed moisture: {max_val:.3f}")
+
+    # Preview used in the technical report (Table 4.1).
+    preview = df[
+        [
+            "time",
+            "soil_moisture",
+            "smoothed_moisture",
+            "normalized_moisture",
+        ]
+    ].head(10)
+    print("\nFirst 10 processed samples:")
+    print(preview.to_string(index=False))
+
+
+if __name__ == "__main__":
+    main()
